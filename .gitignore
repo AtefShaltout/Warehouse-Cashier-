@@ -1,0 +1,15 @@
+# Data files of the program. users.dat has the passwords without encryption.
+*.dat
+invoice_*.txt
+report.csv
+
+# Files that Visual Studio makes again by itself
+.vs/
+x64/
+x86/
+Win32/
+Debug/
+Release/
+obj/
+app/
+*.user
