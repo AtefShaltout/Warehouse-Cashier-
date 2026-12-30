@@ -1,5 +1,4 @@
-// store.h : all the logic of the program (products, sales, users, reports).
-// There is no window code here. main.cpp calls these functions and shows the result.
+// store.h : all the logic of the program. There is no window code here.
 #ifndef STORE_H
 #define STORE_H
 
@@ -9,24 +8,16 @@
 #include "types.h"
 using namespace std;
 
-// What happened, and the message to show to the user.
+// Did it work, and the message to show to the user.
 struct Result
 {
-    bool ok = false;
+    bool ok;
     string message;
 };
 
-enum class SortField
-{
-    CategoryThenPrice,
-    Name,
-    Id,
-    Price,
-    Quantity
-};
+enum class SortField { CategoryThenPrice, Name, Id, Price, Quantity };
 
-// Linear search (overloading): by ID, or by text in the name or the category.
-// Both return the position, or -1 if nothing is found.
+// Linear search (overloading): by ID, or by text in the name or the category. -1 = not found.
 int search(const vector<Product>& list, int id, bool includeDeleted = false);
 int search(const vector<Product>& list, const string& text, int start = 0);
 void sortProducts(vector<Product>& list, SortField field = SortField::CategoryThenPrice);
@@ -34,10 +25,13 @@ void sortProducts(vector<Product>& list, SortField field = SortField::CategoryTh
 double calcTotal(double unitPrice, int quantity, double discount = 0);
 double netTotal(const Sale& sale);
 double totalSales(const vector<Sale>& sales);
-int bestSeller(const vector<Sale>& sales, int& unitsSold);
+string bestSeller(const vector<Sale>& sales);
 
-bool canManage(Role current, Role target);
+void copyText(char destination[], int size, const string& source);
+string toLower(string text);
 string moneyText(double value);
+string dateText(const Date& date);
+string roleName(Role role);
 string invoiceFileName(int invoiceNumber);
 
 class Store
@@ -47,40 +41,32 @@ private:
     RecordFile<User> usersFile;
     RecordFile<Sale> salesFile;
     RecordFile<JournalEntry> journalFile;
-    User currentUser;
-    bool loggedIn;
 
-    bool canUseInventory() const;
     bool applyEntry(JournalEntry entry);
     Result saveChanges(JournalEntry entry);
-    Result checkProduct(const Product& product) const;
+    Result recoverJournal();
+    Result saveProduct(int position, const Product& product);
 
 public:
+    User user;                  // the user who is logged in
+    bool loggedIn = false;
+
     Store();
-
-    // Start
     string startupWarnings();
-    Result recoverJournal();
-    bool hasAdmin() const;
-    Result createFirstAdmin(const string& name, const string& password);
 
-    // Users
+    bool hasAdmin() const;
+    bool canManage(Role target) const;
     Result login(const string& name, const string& password);
-    void logout();
-    bool confirmPassword(const string& password) const;
-    const User& user() const;
-    vector<User> activeUsers() const;
     Result addUser(const string& name, const string& password, Role role);
     Result deleteUser(const string& name);
+    vector<User> activeUsers() const;
 
-    // Products
     vector<Product> activeProducts() const;
     vector<Product> lowProducts() const;
     Result addProduct(Product product);
-    Result updateProduct(const Product& changed);
+    Result updateProduct(Product product);
     Result deleteProduct(int id);
 
-    // Sales
     vector<Sale> validSales() const;
     Result sell(int productId, int quantity, double discount = 0);
     Result returnItems(int invoiceNumber, int quantity);

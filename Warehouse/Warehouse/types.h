@@ -1,4 +1,4 @@
-// types.h : the records that we save in the files, and small helper functions.
+// types.h : the records that we save in the files.
 #ifndef TYPES_H
 #define TYPES_H
 
@@ -8,18 +8,12 @@ using namespace std;
 const int NAME_SIZE = 30;           // 29 letters + '\0'
 const int CATEGORY_SIZE = 20;
 const int PASSWORD_SIZE = 20;
-
 const int MAX_QUANTITY = 1000000;
 const double MAX_PRICE = 1000000;
 const double MAX_DISCOUNT = 20;     // percent
 const int FIRST_INVOICE = 1001;
 
-enum class Role
-{
-    Admin,
-    Manager,
-    Seller
-};
+enum class Role { Admin, Manager, Seller };
 
 struct Date
 {
@@ -65,40 +59,41 @@ public:
     bool active = true;             // false means deleted
     Date dateAdded;                 // nested struct
 
-    int getQuantity() const;
-    bool setQuantity(int newQuantity);
-    bool sell(int amount);
-    bool addStock(int amount);
-    bool isLow() const;
+    int getQuantity() const { return quantity; }
+    bool isLow() const { return quantity <= minQuantity; }
+
+    bool setQuantity(int newQuantity)
+    {
+        if (newQuantity < 0)
+            return false;
+        quantity = newQuantity;
+        return true;
+    }
+
+    // Refuses to sell more than what we have.
+    bool sell(int amount)
+    {
+        if (amount <= 0 || amount > quantity)
+            return false;
+        quantity = quantity - amount;
+        return true;
+    }
 };
 
-// Empty   = no unfinished operation.
-// Pending = an operation started and must be completed.
-enum class JournalState
-{
-    Empty,
-    Pending
-};
+// Pending = a sale or a return started and must be completed.
+enum class JournalState { Empty, Pending };
 
 // The final values of one sale or return, and the places to write them.
 struct JournalEntry
 {
     JournalState state = JournalState::Empty;
     int productPosition = 0;
-    Product product;                // the product after the change
+    Product product;
     int salePosition = 0;
-    Sale sale;                      // the sale after the change
+    Sale sale;
 };
 
-// Helpers
-void copyText(char destination[], int size, const string& source);
-string toLower(string text);
-string roleName(Role role);
-string dateText(const Date& date);
-Date today();
-double roundMoney(double value);
-
-// Checks on a record that was read from a file (overloading)
+// Checks on a record that was read from a file (overloading). The code is in store.cpp.
 bool isValid(const Product& product);
 bool isValid(const User& user);
 bool isValid(const Sale& sale);

@@ -1,30 +1,61 @@
 // store.cpp
+#define _CRT_SECURE_NO_WARNINGS     // lets Visual Studio accept localtime
 #include "store.h"
-#include <fstream>
+#include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <iomanip>
-#include <sstream>
 
-static Result success(const string& message)
+// For the demo only: true stops the program in the middle of a sale or a return.
+// Open the program again and it completes the operation from the journal.
+const bool CRASH_TEST = false;
+
+const string WRITE_ERROR = "A file could not be written. Nothing was saved.";
+const string NOT_ALLOWED = "You are not allowed to do this.";
+
+// ---------- Small helpers ----------
+
+// Copies a string into a fixed char array and always ends it with '\0'.
+void copyText(char destination[], int size, const string& source)
 {
-    Result result;
-    result.ok = true;
-    result.message = message;
-    return result;
+    int i = 0;
+    while (i < size - 1 && i < (int)source.length())
+    {
+        destination[i] = source[i];
+        i++;
+    }
+    destination[i] = '\0';
 }
 
-static Result failure(const string& message)
+string toLower(string text)
 {
-    Result result;
-    result.ok = false;
-    result.message = message;
-    return result;
+    for (char& letter : text)
+        if (letter >= 'A' && letter <= 'Z')
+            letter = letter - 'A' + 'a';
+    return text;
 }
 
+double roundMoney(double value)
+{
+    return floor(value * 100.0 + 0.5) / 100.0;
+}
+
+// to_string gives 6 digits after the point ("14.400000"), and we keep 2.
 string moneyText(double value)
 {
-    ostringstream out;
-    out << fixed << setprecision(2) << value;
-    return out.str();
+    string text = to_string(roundMoney(value));
+    return text.substr(0, text.find(".") + 3);
+}
+
+string dateText(const Date& date)
+{
+    return to_string(date.day) + "/" + to_string(date.month) + "/" + to_string(date.year);
+}
+
+string roleName(Role role)
+{
+    const string names[] = { "Admin", "Manager", "Seller" };
+    return names[(int)role];
 }
 
 string invoiceFileName(int invoiceNumber)
@@ -32,87 +63,112 @@ string invoiceFileName(int invoiceNumber)
     return "invoice_" + to_string(invoiceNumber) + ".txt";
 }
 
+
+Date today()
+{
+    time_t now = time(0);
+    tm* parts = localtime(&now);
+    Date date;
+    date.day = parts->tm_mday;
+    date.month = parts->tm_mon + 1;         // tm_mon starts from 0
+    date.year = parts->tm_year + 1900;      // tm_year counts from 1900
+    return date;
+}
+
+Result makeResult(bool ok, const string& message)
+{
+    Result result;
+    result.ok = ok;
+    result.message = message;
+    return result;
+}
+
+// ---------- Checks on records from the files ----------
+
+// The text must not be empty, and must have '\0' inside the array.
+bool isTextValid(const char text[], int size)
+{
+    bool hasEnd = false;
+    for (int i = 0; i < size; i++)
+        if (text[i] == '\0')
+            hasEnd = true;
+    return hasEnd && text[0] != '\0';
+}
+
+bool isValid(const Product& p)
+{
+    return p.id > 0 && isTextValid(p.name, NAME_SIZE) && isTextValid(p.category, CATEGORY_SIZE)
+        && p.price > 0 && p.price <= MAX_PRICE && p.getQuantity() >= 0 && p.minQuantity >= 0;
+}
+
+bool isValid(const User& u)
+{
+    return isTextValid(u.name, NAME_SIZE) && isTextValid(u.password, PASSWORD_SIZE)
+        && (int)u.role >= 0 && (int)u.role <= 2;
+}
+
+bool isValid(const Sale& s)
+{
+    return s.invoiceNumber >= FIRST_INVOICE && s.productId > 0 && s.quantity > 0
+        && isTextValid(s.productName, NAME_SIZE) && isTextValid(s.seller, NAME_SIZE)
+        && s.unitPrice > 0 && s.unitPrice <= MAX_PRICE && s.total >= 0
+        && s.discount >= 0 && s.discount <= MAX_DISCOUNT
+        && s.returnedQuantity >= 0 && s.returnedQuantity <= s.quantity;
+}
+
+bool isValid(const JournalEntry& e)
+{
+    return e.productPosition >= 0 && e.salePosition >= 0 && isValid(e.product) && isValid(e.sale)
+        && e.product.id == e.sale.productId && e.sale.invoiceNumber == FIRST_INVOICE + e.salePosition;
+}
+
 // ---------- Search and sort ----------
 
 int search(const vector<Product>& list, int id, bool includeDeleted)
 {
-    int position = -1;
-    for (int i = 0; i < (int)list.size() && position == -1; i++)
-    {
+    for (int i = 0; i < (int)list.size(); i++)
         if (isValid(list[i]) && list[i].id == id && (list[i].active || includeDeleted))
-        {
-            position = i;
-        }
-    }
-    return position;
+            return i;
+    return -1;
 }
 
 // Finds the first match from "start", so calling it again gives the next match.
 int search(const vector<Product>& list, const string& text, int start)
 {
     string wanted = toLower(text);
-    int position = -1;
-    for (int i = start; i < (int)list.size() && position == -1; i++)
-    {
-        if (isValid(list[i]) && list[i].active)
-        {
-            bool inName = toLower(list[i].name).find(wanted) != string::npos;
-            bool inCategory = toLower(list[i].category).find(wanted) != string::npos;
-            if (inName || inCategory)
-            {
-                position = i;
-            }
-        }
-    }
-    return position;
+    for (int i = start; i < (int)list.size(); i++)
+        if (isValid(list[i]) && list[i].active
+            && (toLower(list[i].name).find(wanted) != string::npos
+                || toLower(list[i].category).find(wanted) != string::npos))
+            return i;
+    return -1;
 }
 
 // Returns true if a must be before b.
-static bool comesBefore(const Product& a, const Product& b, SortField field)
+bool comesBefore(const Product& a, const Product& b, SortField field)
 {
-    bool before = false;
     switch (field)
     {
-    case SortField::CategoryThenPrice:
+    case SortField::Name:     return toLower(a.name) < toLower(b.name);
+    case SortField::Id:       return a.id < b.id;
+    case SortField::Price:    return a.price < b.price;
+    case SortField::Quantity: return a.getQuantity() < b.getQuantity();
+    default:
         if (toLower(a.category) == toLower(b.category))
-        {
-            before = a.price < b.price;
-        }
-        else
-        {
-            before = toLower(a.category) < toLower(b.category);
-        }
-        break;
-    case SortField::Name:
-        before = toLower(a.name) < toLower(b.name);
-        break;
-    case SortField::Id:
-        before = a.id < b.id;
-        break;
-    case SortField::Price:
-        before = a.price < b.price;
-        break;
-    case SortField::Quantity:
-        before = a.getQuantity() < b.getQuantity();
-        break;
+            return a.price < b.price;
+        return toLower(a.category) < toLower(b.category);
     }
-    return before;
 }
 
 // Selection sort: put the smallest of the remaining products in place i.
 void sortProducts(vector<Product>& list, SortField field)
 {
-    int size = (int)list.size();
-    for (int i = 0; i < size - 1; i++)
+    for (int i = 0; i < (int)list.size() - 1; i++)
     {
         int smallest = i;
-        for (int j = i + 1; j < size; j++)
-        {
+        for (int j = i + 1; j < (int)list.size(); j++)
             if (comesBefore(list[j], list[smallest], field))
-            {
                 smallest = j;
-            }
-        }
         Product temp = list[i];
         list[i] = list[smallest];
         list[smallest] = temp;
@@ -136,45 +192,26 @@ double netTotal(const Sale& sale)
 double totalSales(const vector<Sale>& sales)
 {
     double sum = 0;
-    for (int i = 0; i < (int)sales.size(); i++)
-    {
-        if (isValid(sales[i]))
-        {
-            sum = sum + netTotal(sales[i]);
-        }
-    }
+    for (const Sale& sale : sales)
+        sum += netTotal(sale);
     return sum;
 }
 
-// Units of one product that were sold and not returned.
-static int unitsOf(const vector<Sale>& sales, int productId)
+// For each sale, counts all the units of its product, and keeps the biggest.
+string bestSeller(const vector<Sale>& sales)
 {
-    int units = 0;
-    for (int i = 0; i < (int)sales.size(); i++)
+    string best = "None yet";
+    int most = 0;
+    for (const Sale& sale : sales)
     {
-        if (isValid(sales[i]) && sales[i].productId == productId)
+        int units = 0;
+        for (const Sale& other : sales)
+            if (other.productId == sale.productId)
+                units += other.quantity - other.returnedQuantity;
+        if (units > most)
         {
-            units = units + sales[i].quantity - sales[i].returnedQuantity;
-        }
-    }
-    return units;
-}
-
-// Returns the position of a sale of the best-selling product, or -1 if nothing was sold.
-int bestSeller(const vector<Sale>& sales, int& unitsSold)
-{
-    int best = -1;
-    unitsSold = 0;
-    for (int i = 0; i < (int)sales.size(); i++)
-    {
-        if (isValid(sales[i]))
-        {
-            int units = unitsOf(sales, sales[i].productId);
-            if (units > unitsSold)
-            {
-                unitsSold = units;
-                best = i;
-            }
+            most = units;
+            best = string(sale.productName) + " (" + to_string(units) + ")";
         }
     }
     return best;
@@ -183,97 +220,63 @@ int bestSeller(const vector<Sale>& sales, int& unitsSold)
 // ---------- Start ----------
 
 Store::Store()
-    : productsFile("products.dat"), usersFile("users.dat"),
-      salesFile("sales.dat"), journalFile("journal.dat")
+    : productsFile("products.dat"), usersFile("users.dat"), salesFile("sales.dat"), journalFile("journal.dat")
 {
-    loggedIn = false;
+}
+
+template <class T>
+int countDamaged(const RecordFile<T>& file)
+{
+    int damaged = 0;
+    for (const T& record : file.readAll())
+        if (!isValid(record))
+            damaged++;
+    return damaged;
 }
 
 string Store::startupWarnings()
 {
+    int damaged = countDamaged(productsFile) + countDamaged(usersFile) + countDamaged(salesFile);
     string text;
-    int damaged = productsFile.countDamaged() + usersFile.countDamaged() + salesFile.countDamaged();
     if (damaged > 0)
-    {
         text = to_string(damaged) + " damaged record(s) in the files will be ignored. ";
-    }
     return text + recoverJournal().message;
-}
-
-bool Store::hasAdmin() const
-{
-    vector<User> list = activeUsers();
-    bool found = false;
-    for (int i = 0; i < (int)list.size() && !found; i++)
-    {
-        found = list[i].role == Role::Admin;
-    }
-    return found;
 }
 
 // ---------- Users ----------
 
-// Linear search: returns the position of the active user, or -1.
-static int findUser(const vector<User>& list, const string& name)
+int findUser(const vector<User>& list, const string& name)
 {
-    int position = -1;
-    for (int i = 0; i < (int)list.size() && position == -1; i++)
-    {
+    for (int i = 0; i < (int)list.size(); i++)
         if (isValid(list[i]) && list[i].active && list[i].name == name)
-        {
-            position = i;
-        }
-    }
-    return position;
+            return i;
+    return -1;
 }
 
-static Result checkText(const string& label, const string& text, int size)
+vector<User> Store::activeUsers() const
 {
-    if (text == "")
-    {
-        return failure(label + " can not be empty.");
-    }
-    if ((int)text.length() > size - 1)
-    {
-        return failure(label + " is too long. The maximum is " + to_string(size - 1) + " letters.");
-    }
-    return success("");
+    vector<User> result;
+    for (const User& u : usersFile.readAll())
+        if (isValid(u) && u.active)
+            result.push_back(u);
+    return result;
 }
 
-static Result saveNewUser(RecordFile<User>& usersFile, const string& name, const string& password, Role role)
+bool Store::hasAdmin() const
 {
-    Result check = checkText("User name", name, NAME_SIZE);
-    if (check.ok)
-    {
-        check = checkText("Password", password, PASSWORD_SIZE);
-    }
-    if (!check.ok)
-    {
-        return check;
-    }
-    if (findUser(usersFile.readAll(), name) != -1)
-    {
-        return failure("This user name is already used.");
-    }
-
-    User user;
-    copyText(user.name, NAME_SIZE, name);
-    copyText(user.password, PASSWORD_SIZE, password);
-    user.role = role;
-    if (!usersFile.append(user))
-    {
-        return failure("Could not write the users file.");
-    }
-    return success(roleName(role) + " " + name + " was added.");
+    for (const User& u : activeUsers())
+        if (u.role == Role::Admin)
+            return true;
+    return false;
 }
 
-Result Store::createFirstAdmin(const string& name, const string& password)
+// Admin manages Managers and Sellers. Manager manages Sellers only.
+// Nobody manages an Admin, except creating the first one.
+bool Store::canManage(Role target) const
 {
-    if (hasAdmin())
-    {
-        return failure("There is already an Admin.");
-    }
-    return saveNewUser(usersFile, name, password, Role::Admin);
+    if (target == Role::Admin)
+        return !hasAdmin();
+    return loggedIn && (user.role == Role::Admin || (user.role == Role::Manager && target == Role::Seller));
 }
 
 Result Store::login(const string& name, const string& password)
@@ -281,67 +284,30 @@ Result Store::login(const string& name, const string& password)
     vector<User> list = usersFile.readAll();
     int position = findUser(list, name);
     if (position == -1 || list[position].password != password)
-    {
-        return failure("Wrong user name or password.");
-    }
-    currentUser = list[position];
+        return makeResult(false, "Wrong user name or password.");
+    user = list[position];
     loggedIn = true;
-    return success("Welcome, " + name + ".");
-}
-
-void Store::logout()
-{
-    currentUser = User();
-    loggedIn = false;
-}
-
-bool Store::confirmPassword(const string& password) const
-{
-    return loggedIn && currentUser.password == password;
-}
-
-const User& Store::user() const
-{
-    return currentUser;
-}
-
-// Admin manages Managers and Sellers. Manager manages Sellers only.
-// Nobody manages an Admin, so the Admin account can not be deleted.
-bool canManage(Role current, Role target)
-{
-    if (current == Role::Admin)
-    {
-        return target != Role::Admin;
-    }
-    return current == Role::Manager && target == Role::Seller;
-}
-
-bool Store::canUseInventory() const
-{
-    return loggedIn && currentUser.role != Role::Seller;
-}
-
-vector<User> Store::activeUsers() const
-{
-    vector<User> all = usersFile.readAll();
-    vector<User> result;
-    for (int i = 0; i < (int)all.size(); i++)
-    {
-        if (isValid(all[i]) && all[i].active)
-        {
-            result.push_back(all[i]);
-        }
-    }
-    return result;
+    return makeResult(true, "Welcome, " + name + ".");
 }
 
 Result Store::addUser(const string& name, const string& password, Role role)
 {
-    if (!loggedIn || !canManage(currentUser.role, role))
-    {
-        return failure("You are not allowed to add a " + roleName(role) + ".");
-    }
-    return saveNewUser(usersFile, name, password, role);
+    if (!canManage(role))
+        return makeResult(false, NOT_ALLOWED);
+    if (name == "" || (int)name.length() > NAME_SIZE - 1)
+        return makeResult(false, "The user name must have 1 to " + to_string(NAME_SIZE - 1) + " letters.");
+    if (password == "" || (int)password.length() > PASSWORD_SIZE - 1)
+        return makeResult(false, "The password must have 1 to " + to_string(PASSWORD_SIZE - 1) + " letters.");
+    if (findUser(usersFile.readAll(), name) != -1)
+        return makeResult(false, "This user name is already used.");
+
+    User added;
+    copyText(added.name, NAME_SIZE, name);
+    copyText(added.password, PASSWORD_SIZE, password);
+    added.role = role;
+    if (!usersFile.append(added))
+        return makeResult(false, WRITE_ERROR);
+    return makeResult(true, roleName(role) + " " + name + " was added.");
 }
 
 Result Store::deleteUser(const string& name)
@@ -349,177 +315,95 @@ Result Store::deleteUser(const string& name)
     vector<User> list = usersFile.readAll();
     int position = findUser(list, name);
     if (position == -1)
-    {
-        return failure("User not found.");
-    }
-    if (!loggedIn || !canManage(currentUser.role, list[position].role))
-    {
-        return failure("You are not allowed to delete this user.");
-    }
-
-    User user = list[position];
-    user.active = false;
-    if (!usersFile.writeAt(position, user))
-    {
-        return failure("Could not write the users file.");
-    }
-    return success(name + " was deleted.");
+        return makeResult(false, "User not found.");
+    if (list[position].role == Role::Admin || !canManage(list[position].role))
+        return makeResult(false, NOT_ALLOWED);
+    list[position].active = false;          // the record stays in its place
+    if (!usersFile.writeAt(position, list[position]))
+        return makeResult(false, WRITE_ERROR);
+    return makeResult(true, name + " was deleted.");
 }
 
 // ---------- Products ----------
 
 vector<Product> Store::activeProducts() const
 {
-    vector<Product> all = productsFile.readAll();
     vector<Product> result;
-    for (int i = 0; i < (int)all.size(); i++)
-    {
-        if (isValid(all[i]) && all[i].active)
-        {
-            result.push_back(all[i]);
-        }
-    }
+    for (const Product& p : productsFile.readAll())
+        if (isValid(p) && p.active)
+            result.push_back(p);
     return result;
 }
 
 vector<Product> Store::lowProducts() const
 {
-    vector<Product> active = activeProducts();
     vector<Product> result;
-    for (int i = 0; i < (int)active.size(); i++)
-    {
-        if (active[i].isLow())
-        {
-            result.push_back(active[i]);
-        }
-    }
+    for (const Product& p : activeProducts())
+        if (p.isLow())
+            result.push_back(p);
     return result;
 }
 
-Result Store::checkProduct(const Product& product) const
+// Checks one product and writes its record only, not the whole file.
+Result Store::saveProduct(int position, const Product& product)
 {
-    if (!canUseInventory())
-    {
-        return failure("Sellers can not change the inventory.");
-    }
-    if (product.id < 1)
-    {
-        return failure("The product ID must be more than 0.");
-    }
-    if (!(product.price >= 0.01 && product.price <= MAX_PRICE))
-    {
-        return failure("The price must be from 0.01 to " + moneyText(MAX_PRICE) + ".");
-    }
-    if (product.getQuantity() > MAX_QUANTITY || product.minQuantity < 0 || product.minQuantity > MAX_QUANTITY)
-    {
-        return failure("Quantities must be from 0 to " + to_string(MAX_QUANTITY) + ".");
-    }
-    if (!isValid(product))
-    {
-        return failure("The product details are not complete.");
-    }
-    return success("");
+    if (!loggedIn || user.role == Role::Seller)
+        return makeResult(false, NOT_ALLOWED);
+    if (!isValid(product) || product.getQuantity() > MAX_QUANTITY || product.minQuantity > MAX_QUANTITY)
+        return makeResult(false, "The price must be from 0.01 to 1000000, and quantities from 0 to 1000000.");
+
+    // An unfinished sale must be completed first. If not, completing it later would overwrite this edit.
+    Result recovered = recoverJournal();
+    if (!recovered.ok)
+        return recovered;
+    if (!productsFile.writeAt(position, product))
+        return makeResult(false, WRITE_ERROR);
+    return makeResult(true, string(product.name) + " was saved.");
 }
 
 Result Store::addProduct(Product product)
 {
-    product.active = true;
-    product.price = roundMoney(product.price);
-    product.dateAdded = today();
-
-    Result check = checkProduct(product);
-    if (!check.ok)
-    {
-        return check;
-    }
     // The ID of a deleted product can not be used again, because old invoices use it.
     if (search(productsFile.readAll(), product.id, true) != -1)
-    {
-        return failure("This product ID is already used.");
-    }
-    if (!productsFile.append(product))
-    {
-        return failure("Could not write the products file.");
-    }
-    return success(string(product.name) + " was added.");
+        return makeResult(false, "This product ID is already used.");
+    product.price = roundMoney(product.price);
+    product.dateAdded = today();
+    return saveProduct(productsFile.count(), product);
 }
 
-Result Store::updateProduct(const Product& changed)
+Result Store::updateProduct(Product product)
 {
-    // An unfinished sale must be completed first. If not, completing it later
-    // would overwrite this edit.
-    Result recovered = recoverJournal();
-    if (!recovered.ok)
-    {
-        return recovered;
-    }
-
     vector<Product> list = productsFile.readAll();
-    int position = search(list, changed.id);
+    int position = search(list, product.id);
     if (position == -1)
-    {
-        return failure("Product not found.");
-    }
-
-    Product product = changed;
-    product.active = true;
+        return makeResult(false, "Product not found.");
     product.price = roundMoney(product.price);
     product.dateAdded = list[position].dateAdded;
-    Result check = checkProduct(product);
-    if (!check.ok)
-    {
-        return check;
-    }
-    // Only this record is written again, not the whole file.
-    if (!productsFile.writeAt(position, product))
-    {
-        return failure("Could not write the products file.");
-    }
-    return success(string(product.name) + " was updated.");
+    return saveProduct(position, product);
 }
 
 Result Store::deleteProduct(int id)
 {
-    if (!canUseInventory())
-    {
-        return failure("Sellers can not change the inventory.");
-    }
-    Result recovered = recoverJournal();
-    if (!recovered.ok)
-    {
-        return recovered;
-    }
-
     vector<Product> list = productsFile.readAll();
     int position = search(list, id);
     if (position == -1)
-    {
-        return failure("Product not found.");
-    }
-
-    Product product = list[position];
-    product.active = false;         // the record stays in its place
-    if (!productsFile.writeAt(position, product))
-    {
-        return failure("Could not write the products file.");
-    }
-    return success(string(product.name) + " was deleted.");
+        return makeResult(false, "Product not found.");
+    list[position].active = false;          // the record stays in its place
+    Result result = saveProduct(position, list[position]);
+    if (result.ok)
+        result.message = string(list[position].name) + " was deleted.";
+    return result;
 }
 
-// ---------- Journal ----------
+// ---------- Journal: protects a sale if the program stops in the middle ----------
 
-static bool writeInvoice(const Sale& sale)
+bool writeInvoice(const Sale& sale)
 {
     ofstream out(invoiceFileName(sale.invoiceNumber));
-    if (!out)
-    {
-        return false;
-    }
-    out << fixed << setprecision(2);
-    out << "INVOICE " << sale.invoiceNumber << "\n"
+    out << fixed << setprecision(2)
+        << "INVOICE " << sale.invoiceNumber << "\n"
         << "Date:       " << dateText(sale.date) << "\n"
         << "Seller:     " << sale.seller << "\n"
-        << "--------------------------------\n"
         << "Product:    " << sale.productName << " (ID " << sale.productId << ")\n"
         << "Unit price: " << sale.unitPrice << "\n"
         << "Quantity:   " << sale.quantity << "\n"
@@ -527,11 +411,8 @@ static bool writeInvoice(const Sale& sale)
         << "Discount:   " << sale.discount << "%\n"
         << "TOTAL:      " << sale.total << "\n";
     if (sale.returnedQuantity > 0)
-    {
-        out << "--------------------------------\n"
-            << "Returned:   " << sale.returnedQuantity << "\n"
+        out << "Returned:   " << sale.returnedQuantity << "\n"
             << "NET TOTAL:  " << netTotal(sale) << "\n";
-    }
     out.close();
     return out.good();
 }
@@ -542,265 +423,179 @@ bool Store::applyEntry(JournalEntry entry)
     if (!productsFile.writeAt(entry.productPosition, entry.product)
         || !salesFile.writeAt(entry.salePosition, entry.sale)
         || !writeInvoice(entry.sale))
-    {
         return false;
-    }
     entry.state = JournalState::Empty;
     return journalFile.writeAt(0, entry);
 }
 
-// The only place that saves a sale or a return.
-// Both change two files, so both write in the journal first.
+// The only place that saves a sale or a return. It writes in the journal first,
+// and after Pending is written, the operation must be completed.
 Result Store::saveChanges(JournalEntry entry)
 {
     entry.state = JournalState::Empty;
     bool ready = journalFile.writeAt(0, entry);
-    if (ready)
+    entry.state = JournalState::Pending;
+    if (!ready || !journalFile.writeAt(0, entry))
+        return makeResult(false, WRITE_ERROR);
+    if (CRASH_TEST)
     {
-        // From here the operation must be completed, now or when the program opens again.
-        entry.state = JournalState::Pending;
-        ready = journalFile.writeAt(0, entry);
-    }
-    if (!ready)
-    {
-        return failure("Could not write journal.dat. The operation was not done.");
+        productsFile.writeAt(entry.productPosition, entry.product);     // the stock changes
+        exit(1);                                                        // and the sale is not saved
     }
     if (!applyEntry(entry))
-    {
-        return failure("A file could not be written. The operation will be completed later. Do not enter it again.");
-    }
-    return success("");
+        return makeResult(false, "A file could not be written. The operation will be completed later. Do not enter it again.");
+    return makeResult(true, "");
 }
 
-// Completes an operation that stopped in the middle.
-// Fails only if there is one and it still can not be completed.
+// Completes an operation that stopped in the middle. Fails only if it still can not be completed.
 Result Store::recoverJournal()
 {
     JournalEntry entry;
     if (!journalFile.readAt(0, entry) || entry.state != JournalState::Pending)
+        return makeResult(true, "");         // nothing is unfinished
+    if (!isValid(entry) || entry.productPosition >= productsFile.count() || entry.salePosition > salesFile.count())
     {
-        return success("");         // nothing is unfinished
-    }
-    if (!isValid(entry) || entry.productPosition >= productsFile.count()
-        || entry.salePosition > salesFile.count())
-    {
-        if (!journalFile.writeAt(0, JournalEntry()))
-        {
-            return failure("journal.dat is damaged and can not be written.");
-        }
-        return success("journal.dat was damaged and was ignored.");
+        JournalEntry empty;
+        return makeResult(journalFile.writeAt(0, empty), "journal.dat was damaged and was ignored.");
     }
 
     string invoice = "Invoice " + to_string(entry.sale.invoiceNumber);
     if (!applyEntry(entry))
-    {
-        return failure(invoice + " is not complete, because a file can not be written. Try again later.");
-    }
-    return success("Recovered: " + invoice + " was completed.");
+        return makeResult(false, invoice + " is not complete, because a file can not be written. Try again later.");
+    return makeResult(true, "Recovered: " + invoice + " was completed.");
 }
 
 // ---------- Sales ----------
 
 vector<Sale> Store::validSales() const
 {
-    vector<Sale> all = salesFile.readAll();
     vector<Sale> result;
-    for (int i = 0; i < (int)all.size(); i++)
-    {
-        if (isValid(all[i]))
-        {
-            result.push_back(all[i]);
-        }
-    }
+    for (const Sale& s : salesFile.readAll())
+        if (isValid(s))
+            result.push_back(s);
     return result;
 }
 
 Result Store::sell(int productId, int quantity, double discount)
 {
     if (!loggedIn)
-    {
-        return failure("Login first.");
-    }
+        return makeResult(false, NOT_ALLOWED);
     Result recovered = recoverJournal();
     if (!recovered.ok)
-    {
         return recovered;
-    }
 
     vector<Product> list = productsFile.readAll();
-    int position = search(list, productId);
-    if (position == -1)
-    {
-        return failure("Product not found.");
-    }
-    if (quantity < 1)
-    {
-        return failure("The quantity must be more than 0.");
-    }
-    if (!(discount >= 0 && discount <= MAX_DISCOUNT))
-    {
-        return failure("The discount must be from 0 to " + moneyText(MAX_DISCOUNT) + "%.");
-    }
-
-    Product product = list[position];       // a copy, nothing is saved yet
-    if (!product.sell(quantity))
-    {
-        return failure("Sale refused: only " + to_string(product.getQuantity()) + " available.");
-    }
-
     JournalEntry entry;
-    entry.productPosition = position;
-    entry.product = product;
+    entry.productPosition = search(list, productId);
+    if (entry.productPosition == -1)
+        return makeResult(false, "Product not found.");
+    if (!(discount >= 0 && discount <= MAX_DISCOUNT))
+        return makeResult(false, "The discount must be from 0 to 20%.");
+
+    entry.product = list[entry.productPosition];        // a copy, nothing is saved yet
+    if (!entry.product.sell(quantity))
+        return makeResult(false, "Sale refused: the quantity must be 1 or more, and only " + to_string(entry.product.getQuantity()) + " available.");
+
     entry.salePosition = salesFile.count();
-    entry.sale.invoiceNumber = FIRST_INVOICE + entry.salePosition;
-    entry.sale.productId = product.id;
-    copyText(entry.sale.productName, NAME_SIZE, product.name);
-    entry.sale.unitPrice = product.price;
-    entry.sale.quantity = quantity;
-    entry.sale.discount = discount;
-    entry.sale.total = calcTotal(product.price, quantity, discount);
-    copyText(entry.sale.seller, NAME_SIZE, currentUser.name);
-    entry.sale.date = today();
+    Sale& sale = entry.sale;
+    sale.invoiceNumber = FIRST_INVOICE + entry.salePosition;
+    sale.productId = productId;
+    copyText(sale.productName, NAME_SIZE, entry.product.name);
+    sale.unitPrice = entry.product.price;
+    sale.quantity = quantity;
+    sale.discount = discount;
+    sale.total = calcTotal(sale.unitPrice, quantity, discount);
+    copyText(sale.seller, NAME_SIZE, user.name);
+    sale.date = today();
 
     Result saved = saveChanges(entry);
     if (saved.ok)
-    {
-        saved.message = "Sold. Invoice " + to_string(entry.sale.invoiceNumber)
-                      + ", total " + moneyText(entry.sale.total) + ".";
-        if (product.isLow())
-        {
-            saved.message += " Low stock: only " + to_string(product.getQuantity()) + " left.";
-        }
-    }
+        saved.message = "Sold. Invoice " + to_string(sale.invoiceNumber) + ", total " + moneyText(sale.total) + ".";
+    if (saved.ok && entry.product.isLow())
+        saved.message += " Low stock: only " + to_string(entry.product.getQuantity()) + " left.";
     return saved;
 }
 
 Result Store::returnItems(int invoiceNumber, int quantity)
 {
     if (!loggedIn)
-    {
-        return failure("Login first.");
-    }
+        return makeResult(false, NOT_ALLOWED);
     Result recovered = recoverJournal();
     if (!recovered.ok)
-    {
         return recovered;
-    }
 
-    vector<Sale> sales = salesFile.readAll();
-    int salePosition = -1;
-    for (int i = 0; i < (int)sales.size() && salePosition == -1; i++)
-    {
-        if (isValid(sales[i]) && sales[i].invoiceNumber == invoiceNumber)
-        {
-            salePosition = i;
-        }
-    }
-    if (salePosition == -1)
-    {
-        return failure("Invoice not found.");
-    }
+    // The invoice number gives the position directly.
+    JournalEntry entry;
+    Sale& sale = entry.sale;
+    entry.salePosition = invoiceNumber - FIRST_INVOICE;
+    if (entry.salePosition < 0 || !salesFile.readAt(entry.salePosition, sale) || !isValid(sale))
+        return makeResult(false, "Invoice not found.");
 
-    Sale sale = sales[salePosition];
     int remaining = sale.quantity - sale.returnedQuantity;
-    if (remaining == 0)
-    {
-        return failure("Return refused: everything in this invoice was already returned.");
-    }
     if (quantity < 1 || quantity > remaining)
-    {
-        return failure("Return refused: the quantity must be from 1 to " + to_string(remaining) + ".");
-    }
+        return makeResult(false, "Return refused: " + to_string(remaining) + " item(s) can be returned from this invoice.");
 
     // The product may be deleted after the sale, but its record is still in the file.
-    vector<Product> products = productsFile.readAll();
-    int productPosition = search(products, sale.productId, true);
-    if (productPosition == -1)
-    {
-        return failure("The product record was not found.");
-    }
+    vector<Product> list = productsFile.readAll();
+    entry.productPosition = search(list, sale.productId, true);
+    if (entry.productPosition == -1)
+        return makeResult(false, "The product record was not found.");
+    entry.product = list[entry.productPosition];
+    entry.product.setQuantity(entry.product.getQuantity() + quantity);
 
-    Product product = products[productPosition];
-    product.addStock(quantity);
     double before = netTotal(sale);
-    sale.returnedQuantity = sale.returnedQuantity + quantity;
-
-    JournalEntry entry;
-    entry.productPosition = productPosition;
-    entry.product = product;
-    entry.salePosition = salePosition;
-    entry.sale = sale;
+    sale.returnedQuantity += quantity;
     Result saved = saveChanges(entry);
     if (saved.ok)
-    {
         saved.message = "Returned. Money back: " + moneyText(before - netTotal(sale)) + ".";
-    }
     return saved;
 }
 
 // ---------- Report ----------
 
 // Puts the text between quotes, so a comma inside a name does not break the columns.
-static string csvText(const string& text)
+string csvText(const string& text)
 {
     string result = "\"";
-    for (int i = 0; i < (int)text.length(); i++)
+    for (char letter : text)
     {
-        if (text[i] == '"')
-        {
-            result = result + '"';
-        }
-        result = result + text[i];
+        if (letter == '"')
+            result += '"';          // a quote inside the text is written twice
+        result += letter;
     }
     return result + "\"";
 }
 
 Result Store::exportReport() const
 {
-    if (!canUseInventory())
-    {
-        return failure("Sellers can not export the report.");
-    }
+    if (!loggedIn || user.role == Role::Seller)
+        return makeResult(false, NOT_ALLOWED);
+
     ofstream out("report.csv");
-    if (!out)
-    {
-        return failure("Could not write report.csv. Close it if it is open in Excel.");
-    }
-
     vector<Product> products = activeProducts();
-    sortProducts(products);
     vector<Sale> sales = validSales();
+    sortProducts(products);
 
-    out << "\xEF\xBB\xBF";          // tells Excel that the text is UTF-8 (for Arabic names)
-    out << fixed << setprecision(2);
+    out << "\xEF\xBB\xBF" << fixed << setprecision(2);      // the first 3 bytes tell Excel it is UTF-8
     out << "INVENTORY\nID,Name,Category,Price,Quantity,Minimum,Low stock\n";
-    for (int i = 0; i < (int)products.size(); i++)
+    for (const Product& p : products)
     {
         string low = "No";
-        if (products[i].isLow())
-        {
+        if (p.isLow())
             low = "Yes";
-        }
-        out << products[i].id << "," << csvText(products[i].name) << ","
-            << csvText(products[i].category) << "," << products[i].price << ","
-            << products[i].getQuantity() << "," << products[i].minQuantity << "," << low << "\n";
+        out << p.id << "," << csvText(p.name) << "," << csvText(p.category) << "," << p.price << ","
+            << p.getQuantity() << "," << p.minQuantity << "," << low << "\n";
     }
 
     out << "\nSALES\nInvoice,Date,Product ID,Product,Unit price,Quantity,Discount %,Total,Returned,Net total,Seller\n";
-    for (int i = 0; i < (int)sales.size(); i++)
-    {
-        out << sales[i].invoiceNumber << "," << dateText(sales[i].date) << ","
-            << sales[i].productId << "," << csvText(sales[i].productName) << ","
-            << sales[i].unitPrice << "," << sales[i].quantity << ","
-            << sales[i].discount << "," << sales[i].total << ","
-            << sales[i].returnedQuantity << "," << netTotal(sales[i]) << ","
-            << csvText(sales[i].seller) << "\n";
-    }
+    for (const Sale& s : sales)
+        out << s.invoiceNumber << "," << dateText(s.date) << "," << s.productId << "," << csvText(s.productName) << ","
+            << s.unitPrice << "," << s.quantity << "," << s.discount << "," << s.total << ","
+            << s.returnedQuantity << "," << netTotal(s) << "," << csvText(s.seller) << "\n";
     out << "\nTotal sales after returns," << totalSales(sales) << "\n";
+
     out.close();
     if (!out.good())
-    {
-        return failure("report.csv is not complete.");
-    }
-    return success("Saved in report.csv.");
+        return makeResult(false, "Could not write report.csv. Close it if it is open in Excel.");
+    return makeResult(true, "Saved in report.csv.");
 }
